@@ -1,145 +1,229 @@
+"""
+Training / evaluation pipeline for the GNN-Ising nuclear binding energy model.
+"""
+
 import argparse
 import yaml
 import torch
-import torch_geometric as tg
+import numpy as np
 import pandas as pd
 
-from .graph_builder import build_nuclear_ising_graph
+from .graph_builder import build_nuclear_chart_graph
 from .model import GNNIsing
 
 
+# ------------------------------------------------------------------ #
+# helpers
+# ------------------------------------------------------------------ #
 def load_config(path: str) -> dict:
     with open(path, "r", encoding="utf-8") as f:
         return yaml.safe_load(f)
 
 
-def load_ame_dataset(cfg: dict):
-    data_cfg = cfg["data"]
-    print("Step 1: loading AME2020 measured nuclei data ...")
-
+def load_ame_data(cfg: dict) -> pd.DataFrame:
+    """Load AME2020 measured nuclei and compute BE/A in MeV."""
+    dcfg = cfg["data"]
     ame_cols = ["N", "Z", "A", "el", "ME_keV", "unc1_keV", "BEA_keV", "unc2_keV"]
-    data_path = data_cfg["ame_path"]
-    data = pd.read_csv(
-        data_path,
-        sep=r"\s+",
-        header=0,
-        names=ame_cols,
-        engine="python",
+    df = pd.read_csv(
+        dcfg["ame_path"], sep=r"\s+", header=0, names=ame_cols, engine="python"
     )
-    print(f"  Loaded {len(data)} nuclei from {data_path}")
+    z_min = dcfg.get("z_min", 8)
+    n_min = dcfg.get("n_min", 8)
+    df = df[(df["Z"] >= z_min) & (df["N"] >= n_min)].reset_index(drop=True)
 
-    z_min = data_cfg.get("z_min", 0)
-    n_min = data_cfg.get("n_min", 0)
-    data = data[(data["Z"] >= z_min) & (data["N"] >= n_min)].reset_index(drop=True)
-    print(f"  Filtered to Z>={z_min}, N>={n_min}: {len(data)} nuclei remain")
+    # BE/A in MeV  (AME file stores BEA in keV)
+    df["BE_per_A_MeV"] = df["BEA_keV"] / 1000.0
+    df["BE_exp_MeV"] = df["BEA_keV"] * df["A"] / 1000.0
 
-    use_subset = data_cfg.get("use_subset", False)
-    subset_size = data_cfg.get("subset_size", 100)
-    if use_subset:
-        data = data.head(subset_size).copy()
-        print(f"  [DEBUG] Using subset of first {len(data)} nuclei for fast testing")
-
-    data["BE_exp_MeV"] = data["BEA_keV"] * data["A"] / 1000.0
-    print("Step 2: computed BE_exp_MeV from BE/A and A")
-
-    be_values = data["BE_exp_MeV"].values
-    be_mean = be_values.mean()
-    be_std = be_values.std()
-    print(f"  BE_exp_MeV mean={be_mean:.2f}, std={be_std:.2f}")
-
-    graph_list = []
-    for idx, (_, row) in enumerate(data.iterrows()):
-        z = row["Z"]
-        n = row["N"]
-        be_true = row["BE_exp_MeV"]
-        be_norm = (be_true - be_mean) / be_std
-        graph = build_nuclear_ising_graph(z, n, be_norm, be_true)
-        graph_list.append(graph)
-        if (idx + 1) % 200 == 0:
-            print(f"  Built graphs for {idx + 1} nuclei ...")
-    print(f"Step 3: finished building {len(graph_list)} graphs")
-
-    return graph_list, be_mean, be_std
+    print(f"Loaded {len(df)} nuclei (Z >= {z_min}, N >= {n_min})")
+    return df
 
 
+def create_masks(n: int, train_ratio=0.8, val_ratio=0.1, seed=42):
+    rng = np.random.RandomState(seed)
+    idx = rng.permutation(n)
+    n_tr = int(n * train_ratio)
+    n_va = int(n * val_ratio)
+
+    train_mask = torch.zeros(n, dtype=torch.bool)
+    val_mask   = torch.zeros(n, dtype=torch.bool)
+    test_mask  = torch.zeros(n, dtype=torch.bool)
+
+    train_mask[idx[:n_tr]] = True
+    val_mask[idx[n_tr : n_tr + n_va]] = True
+    test_mask[idx[n_tr + n_va :]] = True
+    return train_mask, val_mask, test_mask
+
+
+# ------------------------------------------------------------------ #
+# main entry
+# ------------------------------------------------------------------ #
 def train(cfg_path: str):
     cfg = load_config(cfg_path)
+    tcfg = cfg["training"]
+    mcfg = cfg["model"]
 
-    train_cfg = cfg["training"]
-    model_cfg = cfg["model"]
-
-    seed = train_cfg.get("seed", 42)
+    seed = tcfg.get("seed", 42)
     torch.manual_seed(seed)
+    np.random.seed(seed)
 
-    graph_list, be_mean, be_std = load_ame_dataset(cfg)
-    loader = tg.loader.DataLoader(
-        graph_list,
-        batch_size=train_cfg.get("batch_size", 1),
-        shuffle=True,
+    # ── data ──
+    df = load_ame_data(cfg)
+    graph = build_nuclear_chart_graph(
+        df,
+        neighbor_dz=cfg["data"].get("neighbor_dz", 2),
+        neighbor_dn=cfg["data"].get("neighbor_dn", 2),
     )
-    print("Step 4: created DataLoader")
+    print(
+        f"Graph: {graph.num_nodes} nodes, {graph.num_edges} edges, "
+        f"{graph.x.shape[1]} features"
+    )
 
-    model = GNNIsing(hidden_dim=model_cfg.get("hidden_dim", 8))
+    tr_mask, va_mask, te_mask = create_masks(
+        graph.num_nodes,
+        train_ratio=tcfg.get("train_ratio", 0.8),
+        val_ratio=tcfg.get("val_ratio", 0.1),
+        seed=seed,
+    )
+    print(
+        f"Split: {tr_mask.sum().item()} train / "
+        f"{va_mask.sum().item()} val / {te_mask.sum().item()} test"
+    )
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    graph = graph.to(device)
+    tr_mask = tr_mask.to(device)
+    va_mask = va_mask.to(device)
+    te_mask = te_mask.to(device)
+
+    # ── model ──
+    model = GNNIsing(
+        in_dim=graph.x.shape[1],
+        num_ldm_features=graph.num_ldm_features,
+        hidden_dim=mcfg.get("hidden_dim", 64),
+        num_layers=mcfg.get("num_layers", 3),
+        dropout=mcfg.get("dropout", 0.1),
+    ).to(device)
+    n_params = sum(p.numel() for p in model.parameters())
+    print(f"Model: {n_params:,} parameters  |  device={device}")
+
     optimizer = torch.optim.Adam(
         model.parameters(),
-        lr=train_cfg.get("lr", 1e-3),
-        weight_decay=train_cfg.get("weight_decay", 1e-4),
+        lr=tcfg.get("lr", 3e-3),
+        weight_decay=tcfg.get("weight_decay", 1e-4),
     )
-    loss_fn = torch.nn.L1Loss()
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer, mode="min", factor=0.5, patience=80, min_lr=1e-6
+    )
+    loss_fn = torch.nn.MSELoss()
 
-    print("Step 5: start training ...")
-    epochs = train_cfg.get("epochs", 50)
+    # ── training loop ──
+    epochs = tcfg.get("epochs", 500)
+    best_val_mae = float("inf")
+    best_state = None
+    patience_counter = 0
+    early_stop_patience = tcfg.get("early_stop_patience", 300)
+
+    print(f"\nTraining for {epochs} epochs …")
     for epoch in range(epochs):
         model.train()
-        total_loss = 0.0
-        for batch_idx, batch in enumerate(loader):
-            optimizer.zero_grad()
-            pred_be = model(batch)
-            loss = loss_fn(pred_be, batch.y)
-            loss.backward()
-            optimizer.step()
-            total_loss += loss.item()
-            if batch_idx < 3 and (epoch + 1) == 1:
-                print(f"  Epoch 1, batch {batch_idx+1}, loss={loss.item():.4f}")
-        avg_loss = total_loss / len(loader)
-        if (epoch + 1) % 10 == 0:
-            approx_mae_mev = avg_loss * be_std
-            print(f"Epoch {epoch+1}, MAE Loss (approx): {approx_mae_mev:.4f} MeV")
+        optimizer.zero_grad()
+        pred = model(graph)
+        loss = loss_fn(pred[tr_mask], graph.y[tr_mask])
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
+        optimizer.step()
 
+        # evaluate every 10 epochs
+        if (epoch + 1) % 10 == 0 or epoch == 0:
+            model.eval()
+            with torch.no_grad():
+                p = model(graph)
+                tr_mae = (p[tr_mask] - graph.y[tr_mask]).abs().mean().item()
+                va_mae = (p[va_mask] - graph.y[va_mask]).abs().mean().item()
+                te_mae = (p[te_mask] - graph.y[te_mask]).abs().mean().item()
+
+            scheduler.step(va_mae)
+
+            if va_mae < best_val_mae:
+                best_val_mae = va_mae
+                best_state = {k: v.clone() for k, v in model.state_dict().items()}
+                patience_counter = 0
+            else:
+                patience_counter += 10
+
+            if (epoch + 1) % 100 == 0:
+                lr_now = optimizer.param_groups[0]["lr"]
+                print(
+                    f"Epoch {epoch+1:5d} | "
+                    f"Train {tr_mae*1000:7.1f} keV | "
+                    f"Val {va_mae*1000:7.1f} keV | "
+                    f"Test {te_mae*1000:7.1f} keV | "
+                    f"LR {lr_now:.1e}"
+                )
+
+            if patience_counter >= early_stop_patience:
+                print(f"Early stopping at epoch {epoch+1}")
+                break
+
+    # ── restore best ──
+    if best_state is not None:
+        model.load_state_dict(best_state)
+
+    # ── final evaluation ──
     model.eval()
     with torch.no_grad():
-        first_graph = graph_list[0]
-        h_i = model.node_encoder(first_graph.x).detach().cpu().numpy().reshape(-1)
-        Z_val = int(first_graph.Z.item())
-        N_val = int(first_graph.N.item())
-        A_val = int(first_graph.A.item())
-        print(f"\n第一个核素 (Z={Z_val}, N={N_val}, A={A_val}) 的核子 h_i 值：")
+        pred_all = model(graph).cpu()
+    y_all = graph.y.cpu()
 
-        # According to construction order in graph_builder: first Z_val protons, then N_val neutrons
-        num_protons = Z_val
-        num_neutrons = N_val
-        proton_indices = list(range(num_protons))
-        neutron_indices = list(range(num_protons, num_protons + num_neutrons))
+    print("\n" + "=" * 60)
+    print("Final results (best validation model)")
+    print("=" * 60)
+    for name, mask in [
+        ("Train", tr_mask.cpu()),
+        ("Val",   va_mask.cpu()),
+        ("Test",  te_mask.cpu()),
+        ("All",   torch.ones(len(y_all), dtype=torch.bool)),
+    ]:
+        err = pred_all[mask] - y_all[mask]
+        mae  = err.abs().mean().item()
+        rmse = (err ** 2).mean().sqrt().item()
+        print(
+            f"  {name:5s}: MAE = {mae*1000:7.1f} keV  ({mae:.4f} MeV)  |  "
+            f"RMSE = {rmse*1000:7.1f} keV  ({rmse:.4f} MeV)"
+        )
 
-        num_show = min(8, len(proton_indices))
-        if num_show > 0:
-            print(f"前{num_show}个质子的h_i：{h_i[:num_show]}")
-        else:
-            print("该核素中没有质子。")
+    # ── learned LDM coefficients ──
+    w = model.ldm_layer.weight.detach().cpu().numpy().flatten()
+    b = model.ldm_layer.bias.detach().cpu().item()
+    print("\nLearned LDM linear weights:")
+    labels = ["volume(const)", "surface(A^-1/3)", "Coulomb", "symmetry", "pairing"]
+    for i, lbl in enumerate(labels):
+        print(f"  w_{lbl:20s} = {w[i]:+.4f}")
+    print(f"  bias                   = {b:+.4f}")
 
-        num_show_n = min(8, len(neutron_indices))
-        if num_show_n > 0:
-            print(f"前{num_show_n}个中子的h_i：{h_i[num_protons:num_protons + num_show_n]}")
-        else:
-            print("该核素中没有中子。")
+    # ── sample predictions ──
+    print("\nSample predictions (first 20 test nuclei):")
+    te_idx = torch.where(te_mask.cpu())[0][:20]
+    for i in te_idx:
+        row = df.iloc[i.item()]
+        Z, N, A = int(row["Z"]), int(row["N"]), int(row["A"])
+        el = row["el"]
+        true_v = y_all[i].item()
+        pred_v = pred_all[i].item()
+        err_kev = (pred_v - true_v) * 1000
+        print(
+            f"  {el:3s}  Z={Z:3d}  N={N:3d}  A={A:3d}  |  "
+            f"True {true_v:.4f}  Pred {pred_v:.4f}  Err {err_kev:+7.1f} keV"
+        )
+
+    return model, graph, pred_all, y_all
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "--config",
-        type=str,
-        default="configs/base.yaml",
+        "--config", type=str, default="configs/base.yaml",
         help="Path to YAML config file.",
     )
     args = parser.parse_args()
@@ -148,4 +232,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

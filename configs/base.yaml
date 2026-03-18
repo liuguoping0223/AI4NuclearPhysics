@@ -2,17 +2,20 @@ data:
   ame_path: data/ame2020_measured_nuclei.txt
   z_min: 8
   n_min: 8
-  use_subset: true
-  subset_size: 600
+  neighbor_dz: 2
+  neighbor_dn: 2
 
 training:
-  batch_size: 1
-  epochs: 50
-  lr: 0.001
+  epochs: 2000
+  lr: 0.003
   weight_decay: 0.0001
   seed: 42
+  train_ratio: 0.8
+  val_ratio: 0.1
+  early_stop_patience: 500
 
 model:
   type: gnn_ising
-  hidden_dim: 8
-
+  hidden_dim: 64
+  num_layers: 4
+  dropout: 0.1
