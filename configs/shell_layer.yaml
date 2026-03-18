@@ -4,9 +4,16 @@ data:
   n_min: 8
   target: be
 
-# Physics model: shell_layer (per-orbital Ising, Scheme B)
+# Physics model: shell_layer (per-orbital Ising with dynamics, Scheme B)
 physics:
   type: shell_layer
+
+# Ising solver: mean-field relaxation to find equilibrium spin orientations
+ising_solver:
+  num_iterations: 30     # mean-field iteration steps
+  learnable_beta: true   # learn inverse temperature
+  init_beta: 1.0         # initial beta
+  damping: 0.3           # mixing: m_new = (1-d)*m_old + d*tanh(beta*h_eff)
 
 training:
   epochs: 3000

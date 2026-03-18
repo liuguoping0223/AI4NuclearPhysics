@@ -243,13 +243,16 @@ def train_shell_layer(cfg: dict, df: pd.DataFrame):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     in_dim = graphs[0].x.shape[1]
+    edge_feat_dim = graphs[0].edge_attr.shape[1] if graphs[0].edge_attr.numel() > 0 else 0
+    ising_solver_cfg = cfg.get("ising_solver", {})
     model = GNNIsing(
         in_dim=in_dim,
-        num_ising_factors=physics.num_ising_factors,
         hidden_dim=mcfg.get("hidden_dim", 64),
         num_layers=mcfg.get("num_layers", 4),
         dropout=mcfg.get("dropout", 0.1),
         mode="shell_layer",
+        edge_feat_dim=edge_feat_dim,
+        ising_solver_cfg=ising_solver_cfg,
     ).to(device)
     n_params = sum(p.numel() for p in model.parameters())
     print(f"Model : {n_params:,} params  |  device={device}")
@@ -321,7 +324,6 @@ def train_shell_layer(cfg: dict, df: pd.DataFrame):
     all_loader = DataLoader(graphs, batch_size=batch_size, shuffle=False)
     pred_all, y_all = _collect_predictions(model, all_loader, device)
 
-    # Ising parameter stats
     print(f"\n{'='*62}")
     print(f"Final results - target: {target_label}")
     print("=" * 62)
@@ -334,6 +336,24 @@ def train_shell_layer(cfg: dict, df: pd.DataFrame):
     print(f"  Val  : MAE = {va_mae:.4f} MeV")
     print(f"  Test : MAE = {te_mae:.4f} MeV")
     print(f"  All  : MAE = {all_mae:.4f} MeV  |  RMSE = {all_rmse:.4f} MeV")
+
+    # Ising dynamics diagnostics
+    with torch.no_grad():
+        sample_batch = next(iter(DataLoader(graphs[:64], batch_size=64)))
+        sample_batch = sample_batch.to(device)
+        _, ising_info = model(sample_batch)
+    beta_val = ising_info["beta"].item()
+    h_vals = ising_info["h"].cpu()
+    J_vals = ising_info["J"].cpu()
+    m_vals = ising_info["m"].cpu()
+    print(f"\nIsing dynamics diagnostics (sample of 64 nuclei):")
+    print(f"  beta (inverse temperature): {beta_val:.4f}")
+    print(f"  h_i  (orbital field):  mean={h_vals.mean():.4f}  "
+          f"std={h_vals.std():.4f}  range=[{h_vals.min():.4f}, {h_vals.max():.4f}]")
+    print(f"  J_ij (coupling):       mean={J_vals.mean():.4f}  "
+          f"std={J_vals.std():.4f}  range=[{J_vals.min():.4f}, {J_vals.max():.4f}]")
+    print(f"  m_i  (magnetization):  mean={m_vals.mean():.4f}  "
+          f"std={m_vals.std():.4f}  range=[{m_vals.min():.4f}, {m_vals.max():.4f}]")
 
     # Sample predictions
     print(f"\nSample predictions ({target_label}, first 20 test nuclei):")
