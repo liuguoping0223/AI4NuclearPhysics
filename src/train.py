@@ -107,24 +107,36 @@ def train(cfg_path: str):
     n_params = sum(p.numel() for p in model.parameters())
     print(f"Model: {n_params:,} parameters  |  device={device}")
 
-    optimizer = torch.optim.Adam(
+    epochs = tcfg.get("epochs", 2000)
+
+    optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=tcfg.get("lr", 3e-3),
         weight_decay=tcfg.get("weight_decay", 1e-4),
     )
-    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, mode="min", factor=0.5, patience=80, min_lr=1e-6
+
+    warmup_epochs = tcfg.get("warmup_epochs", 50)
+    cos_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=max(epochs - warmup_epochs, 1), eta_min=1e-6
     )
-    loss_fn = torch.nn.MSELoss()
+    warmup_scheduler = torch.optim.lr_scheduler.LinearLR(
+        optimizer, start_factor=0.01, end_factor=1.0, total_iters=warmup_epochs
+    )
+    combined_scheduler = torch.optim.lr_scheduler.SequentialLR(
+        optimizer,
+        schedulers=[warmup_scheduler, cos_scheduler],
+        milestones=[warmup_epochs],
+    )
+
+    loss_fn = torch.nn.HuberLoss(delta=0.05)  # robust to outliers (MeV scale)
 
     # ── training loop ──
-    epochs = tcfg.get("epochs", 500)
     best_val_mae = float("inf")
     best_state = None
     patience_counter = 0
-    early_stop_patience = tcfg.get("early_stop_patience", 300)
+    early_stop_patience = tcfg.get("early_stop_patience", 500)
 
-    print(f"\nTraining for {epochs} epochs …")
+    print(f"\nTraining for up to {epochs} epochs …")
     for epoch in range(epochs):
         model.train()
         optimizer.zero_grad()
@@ -133,6 +145,7 @@ def train(cfg_path: str):
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
         optimizer.step()
+        combined_scheduler.step()
 
         # evaluate every 10 epochs
         if (epoch + 1) % 10 == 0 or epoch == 0:
@@ -142,8 +155,6 @@ def train(cfg_path: str):
                 tr_mae = (p[tr_mask] - graph.y[tr_mask]).abs().mean().item()
                 va_mae = (p[va_mask] - graph.y[va_mask]).abs().mean().item()
                 te_mae = (p[te_mask] - graph.y[te_mask]).abs().mean().item()
-
-            scheduler.step(va_mae)
 
             if va_mae < best_val_mae:
                 best_val_mae = va_mae
