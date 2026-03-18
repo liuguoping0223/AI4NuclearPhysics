@@ -7,6 +7,10 @@ data:
   # Target: "be" = total binding energy (MeV), "be_per_a" = BE/A (MeV)
   target: be
 
+# Physics model: "mean_field" (7-factor) or "shell_layer" (per-orbital)
+physics:
+  type: mean_field
+
 training:
   epochs: 3000
   lr: 0.003
