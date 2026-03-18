@@ -37,6 +37,7 @@ def _is_magic(x: int) -> float:
 
 def build_nuclear_chart_graph(
     df: pd.DataFrame,
+    target: str = "be_per_a",
     neighbor_dz: int = 2,
     neighbor_dn: int = 2,
 ) -> Data:
@@ -45,7 +46,8 @@ def build_nuclear_chart_graph(
 
     Parameters
     ----------
-    df : DataFrame with columns Z, N, A, BE_per_A_MeV (target).
+    df : DataFrame  – must contain columns Z, N, A, BEA_MeV, BE_MeV.
+    target : str    – "be_per_a" (BE/A in MeV) or "be" (total BE in MeV).
     neighbor_dz, neighbor_dn : connectivity range in the (Z, N) plane.
 
     Returns
@@ -54,7 +56,7 @@ def build_nuclear_chart_graph(
         x            – node features  (num_nodes, F)
         edge_index   – COO edge list  (2, num_edges)
         edge_attr    – edge features   (num_edges, 3)
-        y            – BE/A in MeV     (num_nodes,)
+        y            – target values   (num_nodes,)
         z_vals, n_vals, a_vals – integer nuclear identifiers
     """
     node_features = []
@@ -69,12 +71,6 @@ def build_nuclear_chart_graph(
         Zf = float(Z)
         Nf = float(N)
 
-        # ── LDM terms for BE/A (indices 0‑4) ──
-        ldm_const = 1.0                                    # volume
-        ldm_surf  = Af ** (-1.0 / 3.0)                     # surface
-        ldm_coul  = Zf * (Zf - 1.0) / (Af ** (4.0 / 3.0)) # Coulomb
-        ldm_sym   = (Nf - Zf) ** 2 / (Af ** 2)             # symmetry
-
         # pairing delta
         if Z % 2 == 0 and N % 2 == 0:
             delta = 1.0
@@ -82,7 +78,25 @@ def build_nuclear_chart_graph(
             delta = -1.0
         else:
             delta = 0.0
-        ldm_pair = delta * Af ** (-1.5)
+
+        # ── LDM terms (indices 0‑4) ──
+        # The functional form depends on the target:
+        #   BE/A = a_v - a_s*A^{-1/3} - a_c*Z(Z-1)/A^{4/3}
+        #          - a_sym*(N-Z)^2/A^2 + a_p*delta/A^{3/2}
+        #   BE   = a_v*A - a_s*A^{2/3} - a_c*Z(Z-1)/A^{1/3}
+        #          - a_sym*(N-Z)^2/A   + a_p*delta*A^{1/2}
+        if target == "be":
+            ldm_vol  = Af
+            ldm_surf = Af ** (2.0 / 3.0)
+            ldm_coul = Zf * (Zf - 1.0) / (Af ** (1.0 / 3.0))
+            ldm_sym  = (Nf - Zf) ** 2 / Af
+            ldm_pair = delta * (Af ** 0.5)
+        else:  # be_per_a
+            ldm_vol  = 1.0
+            ldm_surf = Af ** (-1.0 / 3.0)
+            ldm_coul = Zf * (Zf - 1.0) / (Af ** (4.0 / 3.0))
+            ldm_sym  = (Nf - Zf) ** 2 / (Af ** 2)
+            ldm_pair = delta * Af ** (-1.5)
 
         # ── Additional physics features (indices 5+) ──
         z_frac = Zf / Af
@@ -101,7 +115,7 @@ def build_nuclear_chart_graph(
 
         feat = [
             # 0‑4: LDM terms
-            ldm_const, ldm_surf, ldm_coul, ldm_sym, ldm_pair,
+            ldm_vol, ldm_surf, ldm_coul, ldm_sym, ldm_pair,
             # 5‑8: composition
             z_frac, n_frac, a_third, float(Af),
             # 9‑14: shell structure
@@ -112,7 +126,13 @@ def build_nuclear_chart_graph(
             z_even, n_even,
         ]
         node_features.append(feat)
-        targets.append(row["BE_per_A_MeV"])
+
+        # ── Target value ──
+        if target == "be":
+            targets.append(row["BE_MeV"])
+        else:
+            targets.append(row["BEA_MeV"])
+
         z_list.append(Z)
         n_list.append(N)
         a_list.append(A)

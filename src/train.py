@@ -21,19 +21,13 @@ def load_config(path: str) -> dict:
 
 
 def load_ame_data(cfg: dict) -> pd.DataFrame:
-    """Load AME2020 measured nuclei and compute BE/A in MeV."""
+    """Load AME2020 data table (with BE column) and apply filters."""
     dcfg = cfg["data"]
-    ame_cols = ["N", "Z", "A", "el", "ME_keV", "unc1_keV", "BEA_keV", "unc2_keV"]
-    df = pd.read_csv(
-        dcfg["ame_path"], sep=r"\s+", header=0, names=ame_cols, engine="python"
-    )
+    df = pd.read_csv(dcfg["ame_path"], sep="\t", engine="python")
+
     z_min = dcfg.get("z_min", 8)
     n_min = dcfg.get("n_min", 8)
     df = df[(df["Z"] >= z_min) & (df["N"] >= n_min)].reset_index(drop=True)
-
-    # BE/A in MeV  (AME file stores BEA in keV)
-    df["BE_per_A_MeV"] = df["BEA_keV"] / 1000.0
-    df["BE_exp_MeV"] = df["BEA_keV"] * df["A"] / 1000.0
 
     print(f"Loaded {len(df)} nuclei (Z >= {z_min}, N >= {n_min})")
     return df
@@ -62,6 +56,7 @@ def train(cfg_path: str):
     cfg = load_config(cfg_path)
     tcfg = cfg["training"]
     mcfg = cfg["model"]
+    target = cfg["data"].get("target", "be_per_a")  # "be_per_a" or "be"
 
     seed = tcfg.get("seed", 42)
     torch.manual_seed(seed)
@@ -71,12 +66,19 @@ def train(cfg_path: str):
     df = load_ame_data(cfg)
     graph = build_nuclear_chart_graph(
         df,
+        target=target,
         neighbor_dz=cfg["data"].get("neighbor_dz", 2),
         neighbor_dn=cfg["data"].get("neighbor_dn", 2),
     )
+
+    target_label = "BE (MeV)" if target == "be" else "BE/A (MeV)"
+    print(f"Target: {target_label}")
     print(
         f"Graph: {graph.num_nodes} nodes, {graph.num_edges} edges, "
         f"{graph.x.shape[1]} features"
+    )
+    print(
+        f"Target range: [{graph.y.min().item():.3f}, {graph.y.max().item():.3f}] MeV"
     )
 
     tr_mask, va_mask, te_mask = create_masks(
@@ -128,13 +130,18 @@ def train(cfg_path: str):
         milestones=[warmup_epochs],
     )
 
-    loss_fn = torch.nn.HuberLoss(delta=0.05)  # robust to outliers (MeV scale)
+    # HuberLoss delta adapts to the target scale
+    huber_delta = 5.0 if target == "be" else 0.05
+    loss_fn = torch.nn.HuberLoss(delta=huber_delta)
 
     # ── training loop ──
     best_val_mae = float("inf")
     best_state = None
     patience_counter = 0
     early_stop_patience = tcfg.get("early_stop_patience", 500)
+
+    # Display unit: always MeV for both targets
+    unit = "MeV"
 
     print(f"\nTraining for up to {epochs} epochs …")
     for epoch in range(epochs):
@@ -167,9 +174,9 @@ def train(cfg_path: str):
                 lr_now = optimizer.param_groups[0]["lr"]
                 print(
                     f"Epoch {epoch+1:5d} | "
-                    f"Train {tr_mae*1000:7.1f} keV | "
-                    f"Val {va_mae*1000:7.1f} keV | "
-                    f"Test {te_mae*1000:7.1f} keV | "
+                    f"Train {tr_mae:9.4f} {unit} | "
+                    f"Val {va_mae:9.4f} {unit} | "
+                    f"Test {te_mae:9.4f} {unit} | "
                     f"LR {lr_now:.1e}"
                 )
 
@@ -188,7 +195,7 @@ def train(cfg_path: str):
     y_all = graph.y.cpu()
 
     print("\n" + "=" * 60)
-    print("Final results (best validation model)")
+    print(f"Final results – target: {target_label}")
     print("=" * 60)
     for name, mask in [
         ("Train", tr_mask.cpu()),
@@ -200,21 +207,24 @@ def train(cfg_path: str):
         mae  = err.abs().mean().item()
         rmse = (err ** 2).mean().sqrt().item()
         print(
-            f"  {name:5s}: MAE = {mae*1000:7.1f} keV  ({mae:.4f} MeV)  |  "
-            f"RMSE = {rmse*1000:7.1f} keV  ({rmse:.4f} MeV)"
+            f"  {name:5s}: MAE = {mae:.4f} {unit}  |  "
+            f"RMSE = {rmse:.4f} {unit}"
         )
 
     # ── learned LDM coefficients ──
     w = model.ldm_layer.weight.detach().cpu().numpy().flatten()
     b = model.ldm_layer.bias.detach().cpu().item()
+    if target == "be":
+        ldm_labels = ["volume(A)", "surface(A^2/3)", "Coulomb", "symmetry", "pairing"]
+    else:
+        ldm_labels = ["volume(const)", "surface(A^-1/3)", "Coulomb", "symmetry", "pairing"]
     print("\nLearned LDM linear weights:")
-    labels = ["volume(const)", "surface(A^-1/3)", "Coulomb", "symmetry", "pairing"]
-    for i, lbl in enumerate(labels):
+    for i, lbl in enumerate(ldm_labels):
         print(f"  w_{lbl:20s} = {w[i]:+.4f}")
     print(f"  bias                   = {b:+.4f}")
 
     # ── sample predictions ──
-    print("\nSample predictions (first 20 test nuclei):")
+    print(f"\nSample predictions (first 20 test nuclei, {target_label}):")
     te_idx = torch.where(te_mask.cpu())[0][:20]
     for i in te_idx:
         row = df.iloc[i.item()]
@@ -222,10 +232,11 @@ def train(cfg_path: str):
         el = row["el"]
         true_v = y_all[i].item()
         pred_v = pred_all[i].item()
-        err_kev = (pred_v - true_v) * 1000
+        err = pred_v - true_v
         print(
             f"  {el:3s}  Z={Z:3d}  N={N:3d}  A={A:3d}  |  "
-            f"True {true_v:.4f}  Pred {pred_v:.4f}  Err {err_kev:+7.1f} keV"
+            f"True {true_v:10.4f}  Pred {pred_v:10.4f}  "
+            f"Err {err:+8.4f} {unit}"
         )
 
     return model, graph, pred_all, y_all

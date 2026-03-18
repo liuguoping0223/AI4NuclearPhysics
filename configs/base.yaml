@@ -1,21 +1,25 @@
 data:
-  ame_path: data/ame2020_measured_nuclei.txt
+  ame_path: data/ame2020_with_be.txt
   z_min: 8
   n_min: 8
   neighbor_dz: 2
   neighbor_dn: 2
+  # Target label: "be_per_a" = binding energy per nucleon (MeV)
+  #               "be"       = total binding energy (MeV)
+  target: be
 
 training:
-  epochs: 2000
-  lr: 0.003
+  epochs: 3000
+  lr: 0.001
   weight_decay: 0.0001
   seed: 42
   train_ratio: 0.8
   val_ratio: 0.1
-  early_stop_patience: 500
+  early_stop_patience: 800
+  warmup_epochs: 100
 
 model:
   type: gnn_ising
-  hidden_dim: 64
-  num_layers: 4
-  dropout: 0.1
+  hidden_dim: 128
+  num_layers: 5
+  dropout: 0.05
