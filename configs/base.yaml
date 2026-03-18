@@ -4,13 +4,12 @@ data:
   n_min: 8
   neighbor_dz: 2
   neighbor_dn: 2
-  # Target label: "be_per_a" = binding energy per nucleon (MeV)
-  #               "be"       = total binding energy (MeV)
+  # Target: "be" = total binding energy (MeV), "be_per_a" = BE/A (MeV)
   target: be
 
 training:
   epochs: 3000
-  lr: 0.001
+  lr: 0.003
   weight_decay: 0.0001
   seed: 42
   train_ratio: 0.8
